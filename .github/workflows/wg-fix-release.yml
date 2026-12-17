@@ -1,0 +1,109 @@
+name: macOS and Windows WireGuard Fix Release
+
+on:
+  push:
+    branches:
+      - codex/fix-macos-wireguard-tun
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wg-fix-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          package_json_file: www/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: www/pnpm-lock.yaml
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: go.sum
+
+      - name: Test WireGuard packages
+        run: go test ./services/wg/... -count=1
+
+      - name: Install frontend dependencies
+        run: pnpm --dir www install --frozen-lockfile
+
+      - name: Build cross-platform release binaries
+        env:
+          RELEASE_TAG: alpha
+          BUILD_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('wg-fix-{0}', github.sha) }}
+          BUILD_GIT_COMMIT: ${{ github.sha }}
+          BUILD_GIT_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # build.sh lets GITHUB_REF_NAME override BUILD_VERSION. For branch
+          # builds, prefer the explicit wg-fix-<commit> version above.
+          unset GITHUB_REF_NAME
+          bash ./build.sh --platform all --bintype full --arch all
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum frp-panel-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: frp-panel-wg-fix-${{ github.run_number }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+            title="frp-panel $GITHUB_REF_NAME"
+            prerelease="false"
+          else
+            tag="wg-fix-latest"
+            title="frp-panel WireGuard Fix (macOS + Windows)"
+            prerelease="true"
+          fi
+
+          notes="$(cat <<'EOF'
+          Automated build from the `codex/fix-macos-wireguard-tun` branch.
+
+          Fixes:
+          - macOS: configure WireGuard `utun*` interfaces with `ifconfig` instead of Linux-only netlink.
+          - Windows: keep the WireGuard for Windows tunnel conf on disk for the tunnel service and protect it with a restricted ACL.
+
+          Download the asset matching your OS and CPU architecture. macOS agents need root privileges to create a `utun*` interface. The `SHA256SUMS.txt` asset can be used to verify downloads.
+          EOF
+          )"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$title" --notes "$notes" --prerelease="$prerelease"
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "$title" --notes "$notes" --prerelease="$prerelease"
+          fi
+          gh release upload "$tag" dist/* --clobber

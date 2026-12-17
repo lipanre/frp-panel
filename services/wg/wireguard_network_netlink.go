@@ -1,5 +1,5 @@
-//go:build !windows
-// +build !windows
+//go:build linux
+// +build linux
 
 package wg
 
@@ -13,7 +13,7 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
-// configureLinkAddress 等待链路出现并配置地址/MTU/up。与 wireGuard 结构解耦,
+// configureLinkAddress 等待 Linux 链路出现并配置地址/MTU/up。与 wireGuard 结构解耦,
 // embedded(TUN)与 kernel(netlink wireguard link)两种后端共用。
 func configureLinkAddress(ifaceName, localAddr string, mtu int, log *logrus.Entry) error {
 	log = log.WithField("op", "initNetwork")
@@ -68,10 +68,6 @@ func configureLinkAddress(ifaceName, localAddr string, mtu int, log *logrus.Entr
 	return nil
 }
 
-func (w *wireGuard) initNetwork() error {
-	return configureLinkAddress(w.ifce.GetInterfaceName(), w.ifce.GetLocalAddress(), int(w.ifce.GetInterfaceMtu()), w.svcLogger)
-}
-
 // teardownLink 把指定网卡设为 down。与 wireGuard 结构解耦,
 // embedded(TUN)与 kernel(netlink wireguard link)两种后端共用。
 func teardownLink(ifaceName string, log *logrus.Entry) {
@@ -84,15 +80,4 @@ func teardownLink(ifaceName string, log *logrus.Entry) {
 		}
 	}
 	log.Debug("Cleanup network complete.")
-}
-
-func (w *wireGuard) cleanupNetwork() {
-	log := w.svcLogger.WithField("op", "cleanupNetwork")
-
-	if w.useGvisorNet {
-		log.Infof("skip network cleanup for gvisor netstack")
-		return
-	}
-
-	teardownLink(w.ifce.GetInterfaceName(), w.svcLogger)
 }

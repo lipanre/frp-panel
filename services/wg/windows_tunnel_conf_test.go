@@ -53,4 +53,17 @@ func TestBuildWindowsTunnelConf(t *testing.T) {
 	if _, err := buildWindowsTunnelConf(base); err == nil {
 		t.Fatal("want error on invalid private key")
 	}
+
+	base.PrivateKey = priv.String()
+	for _, name := range []string{"", "CON", "con.test", ".wg0", "wg0.", "wg 0", "wg/0", "wg$0", "this-name-is-way-too-long-for-wireguard"} {
+		base.InterfaceName = name
+		if _, err := buildWindowsTunnelConf(base); err == nil {
+			t.Fatalf("want error for invalid Windows tunnel name %q", name)
+		}
+	}
+	for _, name := range []string{"wg0", "frpp-01", "office_net", "wg=1", "a.b"} {
+		if err := validateWindowsTunnelName(name); err != nil {
+			t.Fatalf("valid Windows tunnel name %q rejected: %v", name, err)
+		}
+	}
 }

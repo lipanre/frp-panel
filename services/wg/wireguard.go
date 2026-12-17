@@ -6,10 +6,10 @@ package wg
 import (
 	"errors"
 	"fmt"
+	"net"
 
 	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
-	"github.com/vishvananda/netlink"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/VaalaCat/frp-panel/defs"
@@ -550,11 +550,11 @@ func (w *wireGuard) GetWGRuntimeInfo() (*pb.WGDeviceRuntimeInfo, error) {
 	if w.useGvisorNet {
 		runtimeInfo.InterfaceName = ifaceName
 	} else {
-		link, err := netlink.LinkByName(ifaceName)
+		iface, err := net.InterfaceByName(ifaceName)
 		if err != nil {
-			return nil, errors.Join(fmt.Errorf("get iface '%s' via netlink", ifaceName), err)
+			return nil, errors.Join(fmt.Errorf("get iface '%s'", ifaceName), err)
 		}
-		runtimeInfo.InterfaceName = link.Attrs().Name
+		runtimeInfo.InterfaceName = iface.Name
 	}
 
 	fillRuntimeMapsFromDirectory(runtimeInfo, w.snapshotPeerDirectory(), w.snapshotParsedPeers(), w.pingProber)

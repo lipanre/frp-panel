@@ -8,18 +8,29 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/windows"
 
 	"github.com/VaalaCat/frp-panel/defs"
 )
+
+// SYSTEM and Built-in Administrators get full control; inheritance is
+// protected so newly created tunnel conf files inherit only these ACEs.
+const windowsWireGuardConfigDirSDDL = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 
 func newKernelPlatformOps() (kernelPlatformOps, error) {
 	exe, err := findWireGuardExe()
 	if err != nil {
 		return nil, err
 	}
-	return &windowsKernelOps{exePath: exe}, nil
+	configDir, err := ensureWindowsWireGuardConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	return &windowsKernelOps{exePath: exe, configDir: configDir}, nil
 }
 
 // findWireGuardExe 检测官方 WireGuard for Windows(spec §11:检测不到则报错引导)
@@ -35,11 +46,71 @@ func findWireGuardExe() (string, error) {
 }
 
 type windowsKernelOps struct {
-	exePath string
+	exePath   string
+	configDir string
 }
 
 func (o *windowsKernelOps) confPath(ifce *defs.WireGuardConfig) string {
-	return filepath.Join(os.TempDir(), "frpp-wg", ifce.GetInterfaceName()+".conf")
+	return filepath.Join(o.configDir, ifce.GetInterfaceName()+".conf")
+}
+
+// ensureWindowsWireGuardConfigDir returns a persistent directory for tunnel
+// configs. WireGuard for Windows stores the config path in the tunnel service
+// command line and re-reads the file whenever the service starts, so the file
+// must outlive the /installtunnelservice invocation.
+func ensureWindowsWireGuardConfigDir() (string, error) {
+	base := strings.TrimSpace(os.Getenv("ProgramData"))
+	if base == "" {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, "frpp-agent-v02", "wireguard")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create WireGuard config directory %s: %w", dir, err)
+	}
+	if err := restrictWindowsWireGuardConfigDir(dir); err != nil {
+		return "", fmt.Errorf("restrict WireGuard config directory %s: %w", dir, err)
+	}
+	return dir, nil
+}
+
+func restrictWindowsWireGuardConfigDir(dir string) error {
+	sd, err := windows.SecurityDescriptorFromString(windowsWireGuardConfigDirSDDL)
+	if err != nil {
+		return err
+	}
+	dirPtr, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return err
+	}
+	handle, err := windows.CreateFile(
+		dirPtr,
+		windows.READ_CONTROL|windows.WRITE_OWNER|windows.WRITE_DAC,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(handle)
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return errors.New("config path is not a directory")
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return errors.New("config directory is a reparse point")
+	}
+	return windows.SetKernelObjectSecurity(
+		handle,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		sd,
+	)
 }
 
 func (o *windowsKernelOps) createLink(ifce *defs.WireGuardConfig, log *logrus.Entry) error {
@@ -47,31 +118,51 @@ func (o *windowsKernelOps) createLink(ifce *defs.WireGuardConfig, log *logrus.En
 	if err != nil {
 		return err
 	}
-	path := o.confPath(ifce)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, []byte(conf), 0o600); err != nil {
-		return err
-	}
+	name := ifce.GetInterfaceName()
 	// 幂等:同名服务残留时先卸载(忽略"不存在"错误)
-	_ = exec.Command(o.exePath, "/uninstalltunnelservice", ifce.GetInterfaceName()).Run()
-	out, err := exec.Command(o.exePath, "/installtunnelservice", path).CombinedOutput()
+	_ = exec.Command(o.exePath, "/uninstalltunnelservice", name).Run()
+
+	path := o.confPath(ifce)
+	// 删除旧文件以保证新文件继承受限目录的 DACL，同时避免把上一轮配置残留在新服务后面。
+	_ = os.Remove(path)
+	if err := os.WriteFile(path, []byte(conf), 0o600); err != nil {
+		return fmt.Errorf("write WireGuard tunnel conf %s: %w", path, err)
+	}
+
+	out, err := installWindowsTunnelService(o.exePath, path)
 	if err != nil {
-		return fmt.Errorf("installtunnelservice failed: %s: %w", string(out), err)
+		_ = os.Remove(path)
+		return fmt.Errorf("installtunnelservice failed: %s: %w", strings.TrimSpace(string(out)), err)
 	}
-	// WireGuardNT 只在安装瞬间读取 conf 建服务,此后配置走 wgctrl 命名管道;
-	// 立即删除明文私钥文件,把暴露窗口从隧道生命周期收窄到一次 exec 调用
-	if err := os.Remove(path); err != nil {
-		log.WithError(err).Warn("remove tunnel conf after install failed")
-	}
+	// 不能删除 conf：隧道服务启动和重启时都会从服务命令行记录的路径重新读取它。
+	// 文件位于仅允许 SYSTEM 和 Administrators 访问的目录中，并在 destroyLink 时清理。
+	log.Infof("WireGuard tunnel conf persisted at %s", path)
 	return nil
+}
+
+func installWindowsTunnelService(exePath, confPath string) ([]byte, error) {
+	var (
+		out []byte
+		err error
+	)
+	for attempt := 0; attempt < 10; attempt++ {
+		out, err = exec.Command(exePath, "/installtunnelservice", confPath).CombinedOutput()
+		if err == nil {
+			return out, nil
+		}
+		msg := strings.ToLower(string(out))
+		if !strings.Contains(msg, "already installed and running") && !strings.Contains(msg, "marked for deletion") {
+			return out, err
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return out, err
 }
 
 func (o *windowsKernelOps) destroyLink(ifce *defs.WireGuardConfig, log *logrus.Entry) {
 	name := ifce.GetInterfaceName()
 	if out, err := exec.Command(o.exePath, "/uninstalltunnelservice", name).CombinedOutput(); err != nil {
-		log.WithError(err).Warnf("uninstalltunnelservice %s: %s", name, string(out))
+		log.WithError(err).Warnf("uninstalltunnelservice %s: %s", name, strings.TrimSpace(string(out)))
 	}
 	_ = os.Remove(o.confPath(ifce))
 }
