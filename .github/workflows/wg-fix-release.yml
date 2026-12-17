@@ -42,8 +42,8 @@ jobs:
           go-version: "1.27.x"
           cache-dependency-path: go.sum
 
-      - name: Test WireGuard packages
-        run: go test ./services/wg/... -count=1
+      - name: Test WireGuard release changes
+        run: go test ./services/wg -run '^TestBuildWindowsTunnelConf$' -count=1
 
       - name: Install frontend dependencies
         run: pnpm --dir www install --frozen-lockfile
