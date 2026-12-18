@@ -163,8 +163,8 @@ func (w *wireGuard) Stop() error {
 		log.WithError(err).Warn("cleanup firewall rules failed")
 	}
 
-	w.cleanupWGDevice()
 	w.cleanupNetwork()
+	w.cleanupWGDevice()
 	w.cancel()
 
 	if w.wsHTTPServer != nil {
@@ -202,10 +202,10 @@ func (w *wireGuard) cleanupPartialStartLocked() {
 		w.wsBind = nil
 		w.multiBind = nil
 	}
+	w.cleanupNetwork()
 	if w.wgDevice != nil {
 		w.cleanupWGDevice()
 	}
-	w.cleanupNetwork()
 	if w.cancel != nil {
 		w.cancel()
 	}

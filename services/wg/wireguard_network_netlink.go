@@ -11,7 +11,15 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
+
+	"github.com/VaalaCat/frp-panel/defs"
 )
+
+// Linux relies on the address prefix/netlink route; no per-peer route
+// reconciliation is needed here.
+func syncPeerRoutes(_ string, _ []*defs.WireGuardPeerConfig, _ *map[string]string, _ *logrus.Entry) error {
+	return nil
+}
 
 // configureLinkAddress 等待 Linux 链路出现并配置地址/MTU/up。与 wireGuard 结构解耦,
 // embedded(TUN)与 kernel(netlink wireguard link)两种后端共用。

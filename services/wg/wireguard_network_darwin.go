@@ -8,13 +8,19 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/sirupsen/logrus"
+
+	"github.com/VaalaCat/frp-panel/defs"
 )
 
-const darwinIfconfigPath = "/sbin/ifconfig"
+const (
+	darwinIfconfigPath = "/sbin/ifconfig"
+	darwinRoutePath    = "/sbin/route"
+)
 
 // darwinCommandRunner is a test seam that keeps interface configuration tests
 // independent from the host network state.
@@ -94,6 +100,155 @@ func configureLinkAddressWithRunner(ifaceName, localAddr string, mtu int, log *l
 func darwinAddressAlreadyExists(output string) bool {
 	output = strings.ToLower(output)
 	return strings.Contains(output, "file exists") || strings.Contains(output, "already exists")
+}
+
+// syncPeerRoutes installs/removes OS routes for every peer AllowedIP. macOS
+// utun devices created by wireguard-go only get a host route for the local
+// address from `ifconfig`, so without these entries traffic to remote overlay
+// addresses falls back to the physical default route.
+func syncPeerRoutes(ifaceName string, peers []*defs.WireGuardPeerConfig, installed *map[string]string, log *logrus.Entry) error {
+	return syncPeerRoutesWithRunner(ifaceName, peers, installed, log, runDarwinCommand)
+}
+
+func syncPeerRoutesWithRunner(ifaceName string, peers []*defs.WireGuardPeerConfig, installed *map[string]string, log *logrus.Entry, runner darwinCommandRunner) error {
+	if log == nil {
+		log = logrus.NewEntry(logrus.New())
+	}
+	log = log.WithField("op", "syncPeerRoutes")
+	if installed == nil {
+		return errors.New("installed route map is nil")
+	}
+	if *installed == nil {
+		*installed = make(map[string]string)
+	}
+
+	desired := darwinPeerRouteDestinations(peers, log)
+	var errs []error
+
+	addDestinations := make([]string, 0, len(desired))
+	for destination := range desired {
+		if _, exists := (*installed)[destination]; exists {
+			continue
+		}
+		addDestinations = append(addDestinations, destination)
+	}
+	sort.Strings(addDestinations)
+	for _, destination := range addDestinations {
+		family := desired[destination]
+		args := []string{"-q", "-n", "add", "-" + family, destination, "-interface", ifaceName}
+		out, err := runner(darwinRoutePath, args...)
+		if err != nil {
+			output := strings.TrimSpace(string(out))
+			if darwinRouteAlreadyExists(output) && darwinRouteUsesInterface(runner, family, destination, ifaceName) {
+				(*installed)[destination] = family
+				log.Debugf("Route %s already uses '%s'.", destination, ifaceName)
+				continue
+			}
+			if output != "" {
+				errs = append(errs, errors.Join(fmt.Errorf("add route %s via '%s': %s", destination, ifaceName, output), err))
+			} else {
+				errs = append(errs, errors.Join(fmt.Errorf("add route %s via '%s'", destination, ifaceName), err))
+			}
+			continue
+		}
+		(*installed)[destination] = family
+		log.Debugf("Route %s added via '%s'.", destination, ifaceName)
+	}
+
+	removeDestinations := make([]string, 0)
+	for destination := range *installed {
+		if _, keep := desired[destination]; keep {
+			continue
+		}
+		removeDestinations = append(removeDestinations, destination)
+	}
+	sort.Strings(removeDestinations)
+	for _, destination := range removeDestinations {
+		family := (*installed)[destination]
+		args := []string{"-q", "-n", "delete", "-" + family, destination}
+		out, err := runner(darwinRoutePath, args...)
+		if err != nil {
+			output := strings.TrimSpace(string(out))
+			if !darwinRouteAlreadyGone(output) {
+				if output != "" {
+					errs = append(errs, errors.Join(fmt.Errorf("delete route %s: %s", destination, output), err))
+				} else {
+					errs = append(errs, errors.Join(fmt.Errorf("delete route %s", destination), err))
+				}
+				continue
+			}
+		}
+		delete(*installed, destination)
+		log.Debugf("Route %s removed.", destination)
+	}
+
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	log.Debugf("Peer routes synced on '%s' (%d destinations).", ifaceName, len(desired))
+	return nil
+}
+
+func darwinPeerRouteDestinations(peers []*defs.WireGuardPeerConfig, log *logrus.Entry) map[string]string {
+	if log == nil {
+		log = logrus.NewEntry(logrus.New())
+	}
+	desired := make(map[string]string)
+	for _, peer := range peers {
+		if peer == nil {
+			continue
+		}
+		for _, raw := range peer.GetAllowedIps() {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			prefix, err := netip.ParsePrefix(trimmed)
+			if err != nil {
+				log.Warnf("skip invalid peer AllowedIPs entry %q: %v", raw, err)
+				continue
+			}
+			prefix = prefix.Masked()
+			if prefix.Bits() == 0 {
+				// frp-panel only assigns overlay/advertised CIDRs, not a full-tunnel
+				// default route. Installing 0/0 via utun without endpoint bypass
+				// routes would blackhole WireGuard's own outer UDP traffic.
+				log.Warnf("skip default peer route %s on macOS; full-tunnel routing is not supported", prefix.String())
+				continue
+			}
+			family := "inet"
+			if !prefix.Addr().Is4() {
+				family = "inet6"
+			}
+			desired[prefix.String()] = family
+		}
+	}
+	return desired
+}
+
+func darwinRouteAlreadyExists(output string) bool {
+	output = strings.ToLower(output)
+	return strings.Contains(output, "file exists") || strings.Contains(output, "already exists")
+}
+
+func darwinRouteAlreadyGone(output string) bool {
+	output = strings.ToLower(output)
+	return strings.Contains(output, "not in table") ||
+		strings.Contains(output, "no such process") ||
+		strings.Contains(output, "not found")
+}
+
+func darwinRouteUsesInterface(runner darwinCommandRunner, family, destination, ifaceName string) bool {
+	out, err := runner(darwinRoutePath, "-n", "get", "-"+family, destination)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == "interface: "+ifaceName {
+			return true
+		}
+	}
+	return false
 }
 
 func teardownLink(ifaceName string, log *logrus.Entry) {

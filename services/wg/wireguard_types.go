@@ -40,6 +40,9 @@ type wireGuard struct {
 	wsBind    *ws.WSBind
 	gvisorNet *netstack.Net
 	fwManager *firewallManager
+	// systemPeerRoutes tracks OS routes installed for peer AllowedIPs when
+	// running with a system TUN (currently used by the Darwin backend).
+	systemPeerRoutes map[string]string // destination CIDR -> inet/inet6
 
 	relayCap     RelayCapability // Start 时检测；GetWGRuntimeInfo 上报
 	running      bool

@@ -27,6 +27,10 @@ func (w *wireGuard) onPeersChangedLocked(reason string) {
 		if err := w.syncGvisorRoutesLocked(); err != nil {
 			w.svcLogger.WithError(err).WithField("op", "onPeersChanged").Warnf("sync gvisor routes failed (%s)", reason)
 		}
+	} else if w.running {
+		if err := w.syncSystemPeerRoutesLocked(); err != nil {
+			w.svcLogger.WithError(err).WithField("op", "onPeersChanged").Warnf("sync system peer routes failed (%s)", reason)
+		}
 	}
 }
 
