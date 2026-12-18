@@ -202,8 +202,10 @@ func (w *wireGuard) cleanupPartialStartLocked() {
 		w.wsBind = nil
 		w.multiBind = nil
 	}
-	w.cleanupNetwork()
 	if w.wgDevice != nil {
+		// cleanupNetwork must run while the TUN still exists so route and link
+		// teardown can see the interface created by this Start attempt.
+		w.cleanupNetwork()
 		w.cleanupWGDevice()
 	}
 	if w.cancel != nil {
